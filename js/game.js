@@ -27,6 +27,7 @@ export const game = {
   W: 0, H: 0, calib: 0, dpr: 1, lineWidth: 1, holes: [],
   pieces: [],          // { key, angle, flip, u, v, fixed }
   showBoard: false,
+  noBoard: false,      // flip demo page: pieces only, no board, no snapping
   inputEnabled: false,
   hintSaved: null,     // pieces saved while a hint is on screen
   anim: null,          // tutorial overlay animation { kind, count, timer }
@@ -74,16 +75,7 @@ const toV = y => (y - game.H / 2) / game.calib;
 
 function ballsOf(p) {
   const x = toX(p.u), y = toY(p.v);
-  const balls = cellOffsets(p.key, p.angle, p.flip, game.calib).map(o => ({ x: x + o.x, y: y + o.y }));
-  if (!p.spin) return balls;
-  // Mid-spin (symmetric pieces only): turn the balls about the piece's own centre.
-  const cx = balls.reduce((s, b) => s + b.x, 0) / balls.length;
-  const cy = balls.reduce((s, b) => s + b.y, 0) / balls.length;
-  const c = Math.cos(p.spin * Math.PI / 180), sn = Math.sin(p.spin * Math.PI / 180);
-  return balls.map(b => {
-    const dx = b.x - cx, dy = b.y - cy;   // counter-clockwise on screen, like a normal rotation
-    return { x: cx + dx * c + dy * sn, y: cy - dx * sn + dy * c };
-  });
+  return cellOffsets(p.key, p.angle, p.flip, game.calib).map(o => ({ x: x + o.x, y: y + o.y }));
 }
 
 // ---------- loading ----------
@@ -163,11 +155,15 @@ export function render() {
   ctx.clearRect(0, 0, game.canvas.width, game.canvas.height);
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
   if (!game.showBoard) return;
-  drawBoard(ctx, game.W, game.H, game.calib, game.holes, game.lineWidth);
+  if (!game.noBoard) drawBoard(ctx, game.W, game.H, game.calib, game.holes, game.lineWidth);
+  const now = performance.now();
   for (let i = game.pieces.length - 1; i >= 0; i--) {
     const p = game.pieces[i];
     const held = i === 0 && game.sel && game.sel.piece === p;
-    ctx.globalAlpha = held ? 0.5 : p.fixed ? 0.8 : 1;
+    const alpha = held ? 0.5 : p.fixed ? 0.8 : 1;
+    ctx.globalAlpha = alpha;
+    if (p.flipAnim && drawFlipping(p, now, alpha)) continue;
+    if (p.turnAnim && drawTurning(p, now, alpha)) continue;
     for (const b of ballsOf(p)) ctx.drawImage(balls[p.key], Math.round(b.x), Math.round(b.y), game.calib, game.calib);
   }
   ctx.globalAlpha = 1;
@@ -242,10 +238,11 @@ function onUp(e) {
   snap(p);
   render();
   if (quick) rotate(p);
-  setTimeout(checkWin, 100);
+  setTimeout(checkWin, Math.max(100, settleMs(p)));   // let the turn or flip land before "well done"
 }
 
 function snap(p) {
+  if (game.noBoard) return;
   const c = game.calib;
   const h = holeAt(game.holes, toX(p.u) + c / 2, toY(p.v) + c / 2, c);
   if (h) { p.u = toU(h.x - c / 2); p.v = toV(h.y - c / 2); }
@@ -259,20 +256,14 @@ export function resetMoveStats() { moveStats.moved = moveStats.rotated = moveSta
 function rotate(p) {
   moveStats.rotated = true;
   game.moves++;
-  if (symmetric90(p.key)) return spin(p);
-  let frame = 0;
-  const step = () => {          // 6 steps of 15 degrees, 10 ms apart, like the original
-    if (frame++ > 5) return;
-    p.angle += 15;
-    render();
-    setTimeout(step, 10);
-  };
-  step();
+  delete p.flipAnim;
+  if (!symmetric90(p.key)) p.angle += 90;      // the real state turns at once; the turn is only drawn
+  startTurnAnim(p);
 }
 
 // Red (plus) and Yellow (square) look the same after a quarter turn. Turning them about their
 // anchor ball would make the square jump, and the original Red did not move at all, so instead
-// they spin 90 degrees about their own centre and end exactly where they started.
+// they turn 90 degrees about their own centre and end exactly where they started.
 const symCache = {};
 function symmetric90(key) {
   if (key in symCache) return symCache[key];
@@ -284,28 +275,166 @@ function symmetric90(key) {
   return (symCache[key] = norm(cells) === norm(cells.map(([x, y]) => [-y, x])));
 }
 
-function spin(p) {
-  let frame = 0;
-  const step = () => {          // same pace as a normal rotation: 6 x 15 degrees, 10 ms apart
-    if (frame++ > 5) { p.spin = 0; render(); return; }
-    p.spin = frame * 15;
-    render();
-    setTimeout(step, 10);
-  };
-  step();
-}
-
 function flip(p) {
+  const before = ballsOf(p);
   const m = flipMode(p.key);
   if (m === 'mirror') p.flip = -p.flip;
   else if (m === 'rot180') p.angle += 180;
   moveStats.flipped = true;
   game.moves++;
+  delete p.turnAnim;
+  startFlipAnim(p, before, ballsOf(p));
+}
+
+// ---------- flip animation ----------
+// Purely visual: the piece's real state (angle, flip) changes at once, so snapping, hit tests and the
+// win check never see a half-flipped piece. On screen the piece is turned over like a real object:
+// it lifts off the board, rotates 180 degrees about a line through its anchor ball that lies in the
+// board's plane, and lands on the new pose. The line is whichever of the four lattice directions, through
+// the anchor ball or the piece's centre, mirrors the old balls onto the new ones (for "rot180" shapes the
+// mirror image equals the half turn; symmetric shapes that don't change, like the green bar, tumble
+// about their centre). When several lines fit, the one with the most visible motion wins.
+// Balls nearer the eye are drawn larger and on top, and cast a shadow on the board. Ball images are
+// never rotated, so the light stays put, as with every other move.
+
+export let FLIP_MS = 300;
+export function setFlipMs(ms) { FLIP_MS = ms; }
+const LIFT = 0.6;       // extra height at mid flip, in balls, so even a piece flipped along its own line visibly hops
+const EYE = 22;         // eye distance in balls, for the perspective size change
+
+function startFlipAnim(p, before, after) {
+  const c = game.calib, tol = c * 0.05;
+  const pivots = [{ x: toX(p.u), y: toY(p.v) },
+    { x: before.reduce((a, b) => a + b.x, 0) / before.length, y: before.reduce((a, b) => a + b.y, 0) / before.length }];
+  let best = null;
+  for (const { x: ax, y: ay } of pivots) for (const deg of [0, 45, 90, 135]) {
+    const dx = Math.cos(deg * Math.PI / 180), dy = Math.sin(deg * Math.PI / 180);
+    const parts = [];
+    let motion = 0;
+    for (const b of before) {
+      const rx = b.x - ax, ry = b.y - ay;
+      const along = rx * dx + ry * dy, perp = ry * dx - rx * dy;      // n = (-dy, dx)
+      const fx = ax + along * dx + perp * dy, fy = ay + along * dy - perp * dx;
+      if (!after.some(q => Math.abs(q.x - fx) < tol && Math.abs(q.y - fy) < tol)) { motion = -1; break; }
+      parts.push({ along: along / c, perp: perp / c });
+      motion += Math.abs(perp);
+    }
+    if (motion >= 0 && (!best || motion > best.motion + 1e-6)) {
+      best = { dx, dy, parts, motion, px: (ax - toX(p.u)) / c, py: (ay - toY(p.v)) / c };
+    }
+  }
+  if (!best) return;                       // no matching mirror line: fall back to the instant flip
+  const maxPerp = Math.max(...best.parts.map(q => Math.abs(q.perp)));
+  p.flipAnim = { dx: best.dx, dy: best.dy, px: best.px, py: best.py, parts: best.parts, maxPerp, start: performance.now() };
+  runFrames();
+}
+
+let framesOn = false;
+function runFrames() {
+  if (framesOn) return;
+  framesOn = true;
+  const frame = () => {
+    render();
+    if (game.pieces.some(q => q.flipAnim || q.turnAnim)) requestAnimationFrame(frame);
+    else framesOn = false;
+  };
+  requestAnimationFrame(frame);
+}
+
+// Draws a piece mid flip; returns false once the flip is over (the caller then draws it normally).
+function drawFlipping(p, now, alpha) {
+  const f = p.flipAnim, t = (now - f.start) / FLIP_MS;
+  if (t >= 1) { delete p.flipAnim; return false; }
+  const c = game.calib, ax = toX(p.u) + f.px * c, ay = toY(p.v) + f.py * c;
+  const th = Math.PI * easeInOut(t);     // ease in and out, 0 to 180 degrees
+  const cos = Math.cos(th), sin = Math.sin(th);
+  const ballsNow = f.parts.map(({ along, perp }) => {
+    const pr = perp * cos;                                   // in-plane distance from the axis
+    const z = sin * (perp + f.maxPerp + LIFT);               // height above the board, never below it
+    return { x: ax + (along * f.dx - pr * f.dy) * c, y: ay + (along * f.dy + pr * f.dx) * c, z };
+  });
+  drawLifted(p, ballsNow, alpha);
+  return true;
+}
+
+// Balls above the board: { x, y } top-left on screen, z height in balls. Nearer balls are drawn
+// larger and on top; each casts a shadow falling down and right (the ball images are lit from the top left).
+function drawLifted(p, list, alpha) {
+  const ctx = game.ctx, c = game.calib;
+  const ballsNow = list.map(b => ({ ...b, s: EYE / (EYE - b.z) })).sort((a, b) => a.z - b.z);
+  ctx.fillStyle = '#000';
+  for (const b of ballsNow) {
+    ctx.globalAlpha = alpha * Math.min(0.35, 0.12 * b.z);
+    ctx.beginPath();
+    ctx.ellipse(b.x + c / 2 + b.z * c * 0.18, b.y + c / 2 + b.z * c * 0.28, c * 0.42, c * 0.36, 0, 0, 2 * Math.PI);
+    ctx.fill();
+  }
+  ctx.globalAlpha = alpha;
+  for (const b of ballsNow) {
+    const size = c * b.s;
+    ctx.drawImage(balls[p.key], b.x + c / 2 - size / 2, b.y + c / 2 - size / 2, size, size);
+  }
+}
+
+// ---------- rotation animation ----------
+// Also purely visual, like the flip: the real angle has already moved on by 90 degrees, and the piece
+// is drawn lagging behind it by `lag` degrees, easing to 0 while it lifts a little and settles back.
+// Normal pieces turn about their anchor ball (where the real rotation pivots); the red plus and the
+// yellow square turn about their centre and land where they started. Tapping again mid-turn adds
+// another 90 degrees to the lag, so quick double taps flow into one smooth half turn.
+
+export let TURN_MS = 200;
+export function setTurnMs(ms) { TURN_MS = ms; }
+const TURN_LIFT = 0.45;  // height at mid turn, in balls
+
+const easeInOut = t => (1 - Math.cos(Math.PI * t)) / 2;
+
+function turnState(p, now) {
+  const a = p.turnAnim, t = Math.min(1, (now - a.start) / TURN_MS);
+  return { t, lag: a.lag0 * (1 - easeInOut(t)), z: Math.max(a.z0 * (1 - t), TURN_LIFT * Math.sin(Math.PI * t)) };
+}
+
+function startTurnAnim(p) {
+  const now = performance.now();
+  let lag0 = 90, z0 = 0;
+  if (p.turnAnim) { const st = turnState(p, now); if (st.t < 1) { lag0 += st.lag; z0 = st.z; } }
+  let px = 0, py = 0;
+  if (symmetric90(p.key)) {
+    const b = ballsOf(p), c = game.calib;
+    px = (b.reduce((s, q) => s + q.x, 0) / b.length - toX(p.u)) / c;
+    py = (b.reduce((s, q) => s + q.y, 0) / b.length - toY(p.v)) / c;
+  }
+  p.turnAnim = { start: now, lag0, z0, px, py };
+  runFrames();
+}
+
+function drawTurning(p, now, alpha) {
+  const st = turnState(p, now);
+  if (st.t >= 1) { delete p.turnAnim; return false; }
+  const c = game.calib, a = p.turnAnim;
+  const cx = toX(p.u) + a.px * c, cy = toY(p.v) + a.py * c;
+  const r = st.lag * Math.PI / 180, cos = Math.cos(r), sin = Math.sin(r);
+  // turn the real (final) positions back clockwise by the lag
+  const list = ballsOf(p).map(b => {
+    const dx = b.x - cx, dy = b.y - cy;
+    return { x: cx + dx * cos - dy * sin, y: cy + dx * sin + dy * cos, z: st.z };
+  });
+  drawLifted(p, list, alpha);
+  return true;
+}
+
+// How long until a piece's turn or flip has landed, in ms.
+function settleMs(p) {
+  const now = performance.now();
+  let ms = 0;
+  if (p.turnAnim) ms = Math.max(ms, TURN_MS - (now - p.turnAnim.start));
+  if (p.flipAnim) ms = Math.max(ms, FLIP_MS - (now - p.flipAnim.start));
+  return ms;
 }
 
 // The original's win test: every hole has some ball over it.
 function checkWin() {
-  if (!game.inputEnabled || game.hintSaved || !game.pieces.length) return;
+  if (game.noBoard || !game.inputEnabled || game.hintSaved || !game.pieces.length) return;
   const c = game.calib, hit = new Set();
   for (const p of game.pieces) for (const b of ballsOf(p)) {
     const h = holeAt(game.holes, b.x + c / 2, b.y + c / 2, c);

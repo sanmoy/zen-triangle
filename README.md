@@ -34,6 +34,7 @@ Inside the extension, progress is saved in Chrome's extension storage under the 
 ## Where it deliberately differs from the originals
 
 - The tutorial follows the web version's five steps. It uses mouse or touch wording depending on how you play, and each message hides once you've done the step.
+- Flips and rotations are animated in 3D: a flip lifts the piece and turns it over (300 ms), a rotation lifts it slightly and turns it smoothly (200 ms). The originals flipped instantly and rotated in six 15° steps. The animation is only drawn: the piece's real position changes at once, and the win check waits for it to land.
 - Clicking or tapping the red (plus) or yellow (square) piece spins it 90° in place and it ends where it started. Originally red didn't move at all; yellow turned around its corner ball and jumped on the web, and didn't move in the extension.
 - Resizing the window keeps your game; the original reloaded the page.
 - Loose pieces that would start off screen on narrow windows are moved just into view.
