@@ -1,6 +1,6 @@
 // Offline support: serve from the network when online and fall back to the cache.
 // Bump VERSION whenever files change so old caches are dropped.
-const VERSION = 'zentriangle-v2-1';
+const VERSION = 'zentriangle-v2-2';
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(VERSION).then(c => c.addAll([
     './', 'index.html', 'manifest.json', 'css/app.css', 'css/buttons.css', 'css/index.css', 'css/page.css', 'css/zen.css', 'css/myfont.ttf',
