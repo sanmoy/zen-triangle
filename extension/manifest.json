@@ -3,7 +3,7 @@
 	"name": "Zen Triangle",
 	"short_name": "Zen Triangle : Board puzzle",
 	"description": "A classic puzzle for everyone. Gameplay is colorful, intuitive and challenging.",
-	"version": "1.6",
+	"version": "1.7",
 	"permissions": [
 		"storage"
 	],
